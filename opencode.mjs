@@ -921,7 +921,8 @@ function replaceLastUserMessages(messages, text) {
           next.push(part);
         }
       }
-      m.content = replaced ? next : text;
+      if (!replaced) m.content = next.length ? [{ type: "text", text }, ...next] : text;
+      else m.content = next;
     } else m.content = text;
     break;
   }
@@ -1735,6 +1736,84 @@ export default async function ArmorPlugin(_input, options = {}) {
     return [];
   }
 
+  const MODALITIES = ["text", "image", "audio", "video", "pdf"];
+  function normalizeModalityList(list) {
+    if (!Array.isArray(list)) return null;
+    const out = [];
+    for (const raw of list) {
+      let item = String(raw || "").trim().toLowerCase();
+      if (item === "vision") item = "image";
+      if (MODALITIES.includes(item) && !out.includes(item)) out.push(item);
+    }
+    if (!out.length) return null;
+    if (!out.includes("text")) out.unshift("text");
+    return out;
+  }
+  function modalitiesFromMap(map) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+    const keys = MODALITIES.filter((k) => typeof map[k] === "boolean");
+    if (!keys.length) return null;
+    const out = MODALITIES.filter((k) => map[k] === true);
+    if (map.text !== false && !out.includes("text")) out.unshift("text");
+    return out.length ? out : ["text"];
+  }
+  function parseArchitectureModality(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const [lhs, rhs] = raw.toLowerCase().split("->");
+    const parseSide = (side) => side
+      ? normalizeModalityList(side.split(/[+,/\s]+/).filter(Boolean))
+      : null;
+    return { input: parseSide(lhs), output: parseSide(rhs) };
+  }
+  // 目录多模态能力：兼容 Magpie 扁平 modalities: ["text", "image"]、
+  // 结构化 modalities: { input, output }、input_modalities、OpenRouter architecture 与 capabilities。
+  // 目录未表态时默认放行 image/attachment（与 reasoning 一致，不在客户端先拦死未知上游）；
+  // 目录显式只列 ["text"] 或 vision: false / attachment: false 时按目录关闭。
+  function modelModalities(source) {
+    const row = source && typeof source === "object" ? source : {};
+    const mods = row.modalities && typeof row.modalities === "object" && !Array.isArray(row.modalities)
+      ? row.modalities : null;
+    const arch = parseArchitectureModality(row.architecture?.modality);
+    let input = normalizeModalityList(mods?.input)
+      ?? normalizeModalityList(Array.isArray(row.modalities) ? row.modalities : null)
+      ?? normalizeModalityList(row.input_modalities)
+      ?? normalizeModalityList(row.architecture?.input_modalities)
+      ?? normalizeModalityList(Array.isArray(row.capabilities?.input) ? row.capabilities.input : null)
+      ?? modalitiesFromMap(row.capabilities?.input)
+      ?? arch?.input
+      ?? null;
+    if (!input) {
+      const visionFlag = row.vision ?? row.supports_vision ?? row.capabilities?.vision;
+      if (visionFlag === false) input = ["text"];
+      else if (visionFlag === true) input = ["text", "image"];
+      else if (row.attachment === false || row.capabilities?.attachment === false) input = ["text"];
+      else input = ["text", "image"];
+    }
+    const output = normalizeModalityList(mods?.output)
+      ?? normalizeModalityList(row.output_modalities)
+      ?? normalizeModalityList(row.architecture?.output_modalities)
+      ?? normalizeModalityList(Array.isArray(row.capabilities?.output) ? row.capabilities.output : null)
+      ?? modalitiesFromMap(row.capabilities?.output)
+      ?? arch?.output
+      ?? ["text"];
+    const hasMedia = input.some((k) => k !== "text");
+    const explicitAttachment = typeof row.attachment === "boolean"
+      ? row.attachment
+      : (typeof row.capabilities?.attachment === "boolean" ? row.capabilities.attachment : null);
+    const attachment = explicitAttachment !== null ? explicitAttachment : hasMedia;
+    return { input, output, attachment };
+  }
+  function modalityFlags(list) {
+    const set = new Set(Array.isArray(list) ? list : ["text"]);
+    return {
+      text: set.has("text"),
+      image: set.has("image"),
+      audio: set.has("audio"),
+      video: set.has("video"),
+      pdf: set.has("pdf"),
+    };
+  }
+
   // 模型列表必须能区分同名模型：优先使用 Magpie 的 magpie_label 供应商，
   // 缺失时退回上游 id / owned_by 的厂商标识，始终产出「厂商 · 模型名」。
   function supplierFromLabel(row) {
@@ -1806,6 +1885,7 @@ export default async function ArmorPlugin(_input, options = {}) {
         let id = base;
         for (let n = 2; used.has(id); n += 1) id = `${base}~${n}`;
         used.add(id);
+        const media = modelModalities(row);
         models[id] = {
           name: modelDisplayName(row, upstream),
           limit: {
@@ -1815,6 +1895,8 @@ export default async function ArmorPlugin(_input, options = {}) {
           // 目录说什么就信什么：说它不想就是不想，列了哪几档就是能选哪几档。
           reasoning: row.reasoning !== false,
           efforts: effortLevels(row),
+          attachment: media.attachment,
+          modalities: { input: media.input, output: media.output },
         };
         modelMeta.set(id, models[id]);
         // 请求进来时 model 已经解析成上游 id 了：两个键都登记，预算地板才查得到。
@@ -1885,6 +1967,7 @@ export default async function ArmorPlugin(_input, options = {}) {
   function modelEntry(id, meta, upstream) {
     const limit = meta && meta.limit ? meta.limit : {};
     const persistent = persistentCapable(id, meta, upstream);
+    const media = modelModalities(meta);
     return {
       id,
       providerID: providerId,
@@ -1906,10 +1989,10 @@ export default async function ArmorPlugin(_input, options = {}) {
         temperature: true,
         // 目录没表态时保持 true：宁可多给一个开关，也不假装模型不想。
         reasoning: meta && meta.reasoning === false ? false : true,
-        attachment: false,
+        attachment: media.attachment,
         toolcall: true,
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
+        input: modalityFlags(media.input),
+        output: modalityFlags(media.output),
         interleaved: false,
       },
       release_date: "",
@@ -1924,18 +2007,21 @@ export default async function ArmorPlugin(_input, options = {}) {
     async config(config) {
       config.provider ??= {};
       const discovered = await refreshCatalog();
-      // 配置形态同样要带档位：OpenCode 自己的界面也从 variant 的键读它们。
+      // 配置形态同样要带档位与多模态声明：OpenCode 1.x/2.x 与 Magpie 会按此判定图片/附件能力。
       const models = Object.fromEntries(
         Object.entries({ ...(discovered ?? {}), ...explicitModels }).map(([id, meta]) => {
           const upstream = modelMap.get(id) ?? id;
           const variants = variantsOf(effortsFor(id, meta, upstream));
           const persistent = persistentCapable(id, meta, upstream);
+          const media = modelModalities(meta);
           return [
             id,
             {
               name: (meta && meta.name) || id,
               ...(meta && meta.limit ? { limit: meta.limit } : {}),
               ...(meta && meta.reasoning === false ? {} : { reasoning: true }),
+              attachment: media.attachment,
+              modalities: { input: media.input, output: media.output },
               ...(persistent ? { provider: { npm: "@ai-sdk/openai" } } : {}),
               ...(Object.keys(variants).length ? { variants } : {}),
             },

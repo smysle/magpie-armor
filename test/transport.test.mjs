@@ -1326,3 +1326,50 @@ test("non-GPT models do not enter the GPT fallback chain", async (t) => {
   assert.equal(server.requests.length, 1);
   assert.equal(response.status, 200);
 });
+
+test("catalog modalities propagate image/attachment capabilities across v1 and v2", async (t) => {
+  const { internalOf, modelOf } = await import("../opencode2.mjs");
+  const catalog = json(200, {
+    data: [
+      { id: "opencode-go/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", modalities: ["text", "image"] },
+      { id: "raccoon/sn-deepseek-v4-1-flash-1214", display_name: "DeepSeek-V4.1-Flash-1214" },
+      { id: "claude/opus", display_name: "Claude Opus", modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
+      { id: "legacy/deepseek-chat", display_name: "DeepSeek V3", modalities: ["text"] },
+      { id: "legacy/no-vision", display_name: "No Vision", vision: false },
+    ],
+  });
+  const server = await fixture(t, catalog, catalog);
+  const hook = await ArmorPlugin({}, { baseURL: server.baseURL, discover: true, minCompletion: 20 });
+  const config = {};
+  await hook.config(config);
+  const cfgModels = config.provider.armor.models;
+  const models = await hook.provider.models({ models: cfgModels });
+
+  // 显式含 image 的扁平数组与未声明 modalities 的上游均开放图片与附件能力。
+  for (const key of ["opencode-go-deepseek-v4.1-flash", "raccoon-sn-deepseek-v4-1-flash-1214"]) {
+    assert.equal(models[key].capabilities.attachment, true);
+    assert.equal(models[key].capabilities.input.image, true);
+    assert.equal(models[key].capabilities.input.text, true);
+    assert.equal(cfgModels[key].attachment, true);
+    assert.deepEqual(cfgModels[key].modalities, { input: ["text", "image"], output: ["text"] });
+    const v2FromConfig = modelOf("armor", { baseURL: server.baseURL, npm: "@ai-sdk/openai-compatible" }, key, internalOf("armor", config.provider.armor, key, cfgModels[key]));
+    const v2FromModels = modelOf("armor", { baseURL: server.baseURL, npm: "@ai-sdk/openai-compatible" }, key, models[key]);
+    assert.deepEqual(v2FromConfig.capabilities.input, ["text", "image"]);
+    assert.deepEqual(v2FromModels.capabilities.input, ["text", "image"]);
+  }
+
+  // 结构化多模态（如 pdf + image）完整保留。
+  assert.equal(models["claude-opus"].capabilities.input.image, true);
+  assert.equal(models["claude-opus"].capabilities.input.pdf, true);
+  assert.equal(models["claude-opus"].capabilities.attachment, true);
+
+  // 目录明确声明仅支持文本或 vision: false 时关闭图片与附件。
+  for (const key of ["legacy-deepseek-chat", "legacy-no-vision"]) {
+    assert.equal(models[key].capabilities.attachment, false);
+    assert.equal(models[key].capabilities.input.image, false);
+    assert.equal(cfgModels[key].attachment, false);
+    assert.deepEqual(cfgModels[key].modalities, { input: ["text"], output: ["text"] });
+    const v2 = modelOf("armor", { baseURL: server.baseURL, npm: "@ai-sdk/openai-compatible" }, key, models[key]);
+    assert.deepEqual(v2.capabilities.input, ["text"]);
+  }
+});
